@@ -1,0 +1,17 @@
+{
+  "name": "lasrp-security",
+  "version": "1.0.0",
+  "private": true,
+  "description": "LASRP anti-nuke, anti-raid and anti-doxx bot",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "discord.js": "^14.22.1",
+    "dotenv": "^16.4.5"
+  }
+}
