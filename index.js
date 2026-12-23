@@ -17,6 +17,8 @@
  *  CHAT        Spam, mass mentions, @everyone attempts, invite links, scam / phishing links,
  *              link shorteners, dangerous files (.exe ...), new-member link / media limits,
  *              hijacked webhooks.
+ *  HR REVIEW   A flagged message is deleted, then a card in the same channel asks HR (HR_ROLE_IDS)
+ *              "send it?" with Yes / No / View. Yes re-sends the message with its pictures, No keeps it deleted.
  *  PANIC       /security panic on (or !panic) strips dangerous permissions from every role, locks
  *              every channel and pauses invites. /security panic off (or !unpanic) undoes it.
  *
@@ -227,8 +229,21 @@ const C = {
     linkAction: choice('LINK_ACTION', 'delete', ACTIONS),
     newLinkMinutes: int('NEW_MEMBER_LINK_MINUTES', 10, 0, 10080),
     newMediaMinutes: int('NEW_MEMBER_MEDIA_MINUTES', 0, 0, 10080),
+    maxLines: int('MAX_MESSAGE_LINES', 15, 0, 500),
+    linesAction: choice('LINES_ACTION', 'delete', ACTIONS),
     webhookSpam: bool('WEBHOOK_SPAM_PROTECTION', true),
     allowedWebhooks: new Set(ids('ALLOWED_WEBHOOK_IDS')),
+  },
+
+  review: {
+    enabled: bool('HR_REVIEW_ENABLED', true),
+    hrRoles: ids('HR_ROLE_IDS'),
+    pingHr: bool('REVIEW_PING_HR', false),
+    minutes: int('REVIEW_EXPIRE_MINUTES', 60, 1, 1440),
+    // most serious doxx level HR may re-send: 0 none, 1 low, 2 medium, 3 high
+    doxx: { none: 0, low: 1, medium: 2, high: 3 }[choice('REVIEW_DOXX', 'medium', ['none', 'low', 'medium', 'high'])],
+    skip: new Set(list('REVIEW_SKIP', 'spam').map((x) => x.toLowerCase())),
+    maxFileMb: int('REVIEW_MAX_FILE_MB', 10, 1, 100),
   },
 
   panic: {
@@ -1780,11 +1795,243 @@ function checkLinks(m, member, t) {
   return null;
 }
 
+/* ================================================================== */
+/* HR REVIEW (Yes / No on flagged messages)                            */
+/* ================================================================== */
+
+// Held messages live in memory only. They are never written to disk or to the log,
+// and are forgotten once HR decides, the time runs out, or the bot restarts.
+const reviews = new Map(); // reviewId -> held message
+const reviewCards = new Map(); // channelId -> [times], so a flood cannot fill a channel with cards
+const isHr = (member) => Boolean(member?.roles?.cache) && C.review.hrRoles.some((r) => member.roles.cache.has(r));
+const isPicture = (name) => /\.(?:png|jpe?g|gif|webp|avif|bmp)$/i.test(name);
+
+function canReview(m, kind, sev) {
+  if (!C.review.enabled || !C.review.hrRoles.length) return false;
+  if (state.raid?.active || state.panic?.active) return false; // no cards while under attack
+  if (kind === 'file' || C.review.skip.has(kind)) return false; // .exe and similar files are never sent again
+  if (kind === 'doxx' && (!C.review.doxx || SEV[sev] > C.review.doxx)) return false;
+  if (reviews.size >= 50 || [...reviews.values()].filter((r) => r.userId === m.author.id).length >= 3) return false;
+  const now = Date.now();
+  const recentCards = (reviewCards.get(m.channelId) || []).filter((t) => now - t < 60_000);
+  reviewCards.set(m.channelId, recentCards);
+  return recentCards.length < 6;
+}
+
+async function downloadFile(url) {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return Buffer.from(await res.arrayBuffer());
+  } catch (err) {
+    console.error('[review] could not save an attachment:', err.message);
+    return null;
+  }
+}
+
+// Copies the message BEFORE it is deleted (Discord removes the files of a deleted message).
+function holdMessage(m) {
+  const max = C.review.maxFileMb * 1024 * 1024;
+  let total = [...reviews.values()].reduce((n, r) => n + r.bytes, 0);
+  let bytes = 0;
+  const files = [...m.attachments.values()].slice(0, 10).map((a) => {
+    const size = a.size || 0;
+    const fits = size <= max && total + size <= 150 * 1024 * 1024;
+    if (fits) {
+      total += size;
+      bytes += size;
+    }
+    return { name: a.name || 'file', data: fits ? downloadFile(a.url) : Promise.resolve(null) };
+  });
+  const stickers = [...(m.stickers?.values?.() || [])].map((x) => x.url).filter(Boolean);
+  return { content: [m.content || '', ...stickers].filter(Boolean).join('\n'), files, bytes };
+}
+
+const noFence = (x) => String(x).replace(/```/g, "'''");
+const codeBlock = (x) => `\`\`\`\n${noFence(x)}\n\`\`\``;
+
+// what everyone in the channel sees: links are taken out, long messages are cut
+function previewOf(content) {
+  const hidden = normalize(content)
+    .replace(/https?:\/\/\S+/gi, '[link hidden]')
+    .replace(INVITE_RE, '[link hidden]')
+    .replace(URL_RE, '[link hidden]');
+  const lines = hidden.split('\n');
+  let out = clip(lines.slice(0, 6).join('\n'), 400);
+  if (lines.length > 6) out += `\n... (${lines.length} lines in total)`;
+  return out.trim();
+}
+
+function reviewCard(r) {
+  const pics = r.files.filter((f) => isPicture(f.name)).length;
+  const others = r.files.length - pics;
+  const attached = [pics ? plural(pics, 'picture') : null, others ? plural(others, 'file') : null].filter(Boolean).join(', ');
+  const preview = r.hideContent ? '' : previewOf(r.content);
+  const said = r.hideContent
+    ? '> The message is hidden because it may contain private information. HR can press **View**.'
+    : preview
+      ? `**They said:**\n${codeBlock(preview)}`
+      : null;
+  return new ContainerBuilder()
+    .setAccentColor(COLORS.yellow)
+    .addTextDisplayComponents(
+      text(
+        [
+          '## Message Held For Review',
+          `> **From:** <@${r.userId}>`,
+          `> **Why:** ${r.label}`,
+          attached ? `> **Attached:** ${attached}` : null,
+          said,
+          '**Should this message be sent?**',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      ),
+    )
+    .addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`rev:yes:${r.id}`).setLabel('Yes, send it').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`rev:no:${r.id}`).setLabel('No, keep it deleted').setStyle(ButtonStyle.Danger),
+        new ButtonBuilder().setCustomId(`rev:view:${r.id}`).setLabel('View').setStyle(ButtonStyle.Secondary),
+      ),
+    )
+    .addSeparatorComponents(divider())
+    .addTextDisplayComponents(text(`-# Only HR can use these buttons. With no answer it stays deleted (ends <t:${unix(r.expires)}:R>).`));
+}
+
+async function postReview(m, held, { label, kind, hideContent = false }) {
+  const r = {
+    ...held,
+    id: crypto.randomBytes(5).toString('hex'),
+    userId: m.author.id,
+    channelId: m.channelId,
+    label,
+    kind,
+    hideContent,
+    expires: Date.now() + C.review.minutes * 60_000,
+    busy: false,
+  };
+  reviews.set(r.id, r);
+  try {
+    const roles = C.review.pingHr ? C.review.hrRoles : [];
+    const msg = await m.channel.send({
+      components: [...(roles.length ? [text(roles.map((x) => `<@&${x}>`).join(' '))] : []), reviewCard(r)],
+      flags: V2,
+      allowedMentions: { parse: [], roles },
+    });
+    r.message = msg;
+    reviewCards.set(m.channelId, [...(reviewCards.get(m.channelId) || []), Date.now()]);
+    r.timer = setTimeout(() => expireReview(r.id).catch(() => {}), C.review.minutes * 60_000);
+  } catch (err) {
+    reviews.delete(r.id);
+    console.error('[review] could not post the card:', err.message);
+  }
+}
+
+async function expireReview(id) {
+  const r = reviews.get(id);
+  if (!r || r.busy) return;
+  reviews.delete(id);
+  await r.message?.delete().catch(() => {});
+}
+
+const loadFiles = async (r) => {
+  const loaded = await Promise.all(r.files.map(async (f) => ({ name: f.name, attachment: await f.data })));
+  return { files: loaded.filter((f) => f.attachment), lost: loaded.filter((f) => !f.attachment).length };
+};
+
+// splits long text at line ends where possible
+function chunks(str, size) {
+  const out = [];
+  let rest = str;
+  while (rest.length > size) {
+    let cut = rest.lastIndexOf('\n', size);
+    if (cut < size / 2) cut = size;
+    out.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\n/, '');
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
+// Sent as a normal message (not a card) so links and GIFs show up like they would have. Nobody is pinged.
+async function sendHeld(r, channel) {
+  const { files, lost } = await loadFiles(r);
+  if (!r.content && !files.length) throw new Error('the picture or file could not be saved (too large, or Discord had already removed it)');
+  const head = `**<@${r.userId}> said** *(approved by HR)*:`;
+  const parts = `${head}\n${r.content}`.length <= 2000 ? [`${head}\n${r.content}`] : [head, ...chunks(r.content, 2000)];
+  const opts = { allowedMentions: { parse: [] } };
+  for (let n = 0; n < parts.length - 1; n++) await channel.send({ content: parts[n], ...opts });
+  const last = parts[parts.length - 1];
+  try {
+    await channel.send({ content: last, files, ...opts });
+  } catch (err) {
+    if (files.length < 2) throw err;
+    await channel.send({ content: last, ...opts }); // too much for one message: one file at a time
+    for (const f of files) await channel.send({ files: [f], ...opts });
+  }
+  return lost;
+}
+
+async function onReviewButton(i) {
+  const [, action, id] = i.customId.split(':');
+  if (!isHr(i.member)) return i.reply({ content: 'Only HR can decide this.', flags: EPH });
+  const r = reviews.get(id);
+  if (!r) {
+    return i.update({ components: [card('Review Closed', '> This message is no longer saved (the time ran out or the bot restarted), so it stays deleted.', COLORS.grey)], flags: V2 });
+  }
+  if (r.busy) return i.reply({ content: 'Someone from HR is already handling this one.', flags: EPH });
+
+  if (action === 'view') {
+    await i.deferReply({ flags: EPH });
+    const { files, lost } = await loadFiles(r);
+    const warn = r.kind === 'phishing' ? '\n**Do not open the link: it looks like a scam.**' : '';
+    const parts = r.content ? chunks(noFence(r.content), 1700).map(codeBlock) : ['*No text.*'];
+    await i.editReply({
+      content: `Only you can see this.${warn}${lost ? `\n${plural(lost, 'file')} could not be saved.` : ''}\n${parts[0]}`,
+      files,
+      allowedMentions: { parse: [] },
+    });
+    for (const part of parts.slice(1)) await i.followUp({ content: part, flags: EPH, allowedMentions: { parse: [] } });
+    return;
+  }
+
+  if (action === 'yes' && r.userId === i.user.id) {
+    return i.reply({ content: 'You cannot approve your own message. Ask someone else from HR.', flags: EPH });
+  }
+
+  r.busy = true;
+  await i.deferUpdate();
+  const channel = i.channel || client.channels.cache.get(r.channelId);
+  let lost = 0;
+  if (action === 'yes') {
+    try {
+      lost = await sendHeld(r, channel);
+    } catch (err) {
+      r.busy = false;
+      return i.followUp({ content: `I could not send it: ${clean(err.message, 300)}.`, flags: EPH });
+    }
+  }
+  clearTimeout(r.timer);
+  reviews.delete(id);
+  await i.message.delete().catch(() => {});
+  if (lost) await i.followUp({ content: `Sent, but ${plural(lost, 'file')} could not be saved and is missing.`, flags: EPH }).catch(() => {});
+  await secLog([
+    card(
+      action === 'yes' ? 'Held Message Sent' : 'Held Message Declined',
+      [`> **HR:** ${who(i.user.id)}`, `> **Written by:** ${who(r.userId)}`, `> **Channel:** <#${r.channelId}>`, `> **It was held for:** ${r.label}`],
+      action === 'yes' ? COLORS.green : COLORS.grey,
+    ),
+  ]);
+}
+
 async function handleDoxx(m, member, d, edited) {
   const guild = m.guild;
+  const held = canReview(m, 'doxx', d.sev) ? holdMessage(m) : null; // copied before it is deleted
   await m.delete().catch((e) => console.error('[doxx] could not delete:', e.message));
   const action = C.doxx.actions[d.sev];
   const types = d.hits.map((h) => h.label).join(', ');
+  if (held) await postReview(m, held, { label: types, kind: 'doxx', hideContent: true });
   let purged = 0;
   if (d.sev === 'high' && C.doxx.purgeMinutes && !untouchable(guild, member)) {
     purged = await purgeRecent(guild, member.id, C.doxx.purgeMinutes * 60_000, m.id);
@@ -1798,6 +2045,7 @@ async function handleDoxx(m, member, d, edited) {
             ? `> Your message in **${C.name}** was removed because it looked like a doxxing or swatting threat.`
             : `> Your message in **${C.name}** was removed because it looked like it contained personal information (${types.toLowerCase()}).`,
           '> Never post personal details such as addresses, phone numbers, IP addresses, real names or photos of yourself or anyone else.',
+          held ? '> HR will look at it and can still decide to send it.' : null,
         ],
         COLORS.orange,
       ),
@@ -1829,10 +2077,12 @@ async function handleDoxx(m, member, d, edited) {
 
 async function handleFilter(m, member, f, { purgeMs = 0 } = {}) {
   const guild = m.guild;
+  const held = canReview(m, f.kind) ? holdMessage(m) : null; // copied before it is deleted
   await m.delete().catch(() => {});
+  if (held) await postReview(m, held, { label: f.label, kind: f.kind });
   const purged = purgeMs ? await purgeRecent(guild, member.id, purgeMs, m.id) : 0;
   if (C.filters.dmUsers && f.action !== 'none') {
-    await dmComponents(member.id, [card('Message removed', [`> Your message in **${C.name}** was removed: ${f.label}.`], COLORS.orange)]);
+    await dmComponents(member.id, [card('Message removed', [`> Your message in **${C.name}** was removed: ${f.label}.`, held ? '> HR will look at it and can still decide to send it.' : null], COLORS.orange)]);
   }
   const result = await applyAction(guild, member, f.action, f.label, { timeoutMin: C.filters.timeoutMinutes, deleteSeconds: f.sev === 'high' ? 3600 : 0 });
   if (f.kind === 'newlink' || f.kind === 'newmedia') return; // routine, not worth a log
@@ -1907,6 +2157,11 @@ async function onMessage(m, edited = false) {
 
   if (C.filters.blockEveryone && /@(?:everyone|here)\b/.test(t) && !member.permissionsIn(m.channel).has(PermissionFlagsBits.MentionEveryone)) {
     return handleFilter(m, member, { kind: 'everyone', label: '@everyone / @here ping attempt', action: 'delete' });
+  }
+
+  const lineCount = t.split('\n').length;
+  if (C.filters.maxLines && lineCount > C.filters.maxLines) {
+    return handleFilter(m, member, { kind: 'lines', label: `Too many lines (${lineCount}, the limit is ${C.filters.maxLines})`, action: C.filters.linesAction });
   }
 
   const mentions = new Set([...m.mentions.users.keys(), ...m.mentions.roles.keys()]).size;
@@ -2070,6 +2325,7 @@ function statusLines(guild) {
     `> **Anti-Raid:** ${C.raid.enabled ? 'On' : 'Off'} · **${C.raid.joins}** joins in **${C.raid.seconds}s** = raid · new joiners **${C.raid.action}** · accounts under **${C.raid.minAgeDays}** days: **${C.raid.youngAction}**`,
     `> **Anti-Doxx:** ${C.doxx.enabled ? 'On' : 'Off'} · high **${C.doxx.actions.high}** · medium **${C.doxx.actions.medium}** · low **${C.doxx.actions.low}** · threats **${C.doxx.actions.threat}** · protected terms **${C.doxx.terms.length}**`,
     `> **Chat Filter:** ${C.filters.enabled ? 'On' : 'Off'} · spam **${C.filters.spamMax}/${C.filters.spamSeconds}s** · mentions **${C.filters.maxMentions || 'off'}** · invites **${C.filters.blockInvites ? 'blocked' : 'allowed'}** · phishing **${C.filters.blockPhishing ? 'blocked' : 'allowed'}** · files **${C.filters.blockFiles ? 'blocked' : 'allowed'}**`,
+    `> **HR Review:** ${C.review.enabled && C.review.hrRoles.length ? `On · decided by ${C.review.hrRoles.map((r) => `<@&${r}>`).join(' ')} · waiting **${reviews.size}**` : 'Off (set HR_ROLE_IDS)'}`,
     '### Right Now',
     `> **Raid mode:** ${state.raid?.active ? `On since <t:${unix(state.raid.since)}:R>` : 'Off'} · **Lockdown:** ${state.lockdown?.active ? 'On' : 'Off'} · **Panic:** ${state.panic?.active ? 'On' : 'Off'}`,
     `> **Quarantined:** ${Object.keys(state.quarantine).length} · **Incidents (24h):** ${day}`,
@@ -2254,6 +2510,7 @@ client.on('interactionCreate', async (i) => {
     if (i.guildId !== C.guildId) return;
     if (i.isChatInputCommand() && i.commandName === 'security') return await onSecurity(i);
     if (i.isButton() && i.customId.startsWith('sec:')) return await onButton(i);
+    if (i.isButton() && i.customId.startsWith('rev:')) return await onReviewButton(i);
   } catch (err) {
     console.error('[command]', err);
     const payload = { content: 'Something went wrong. Check the bot console.', flags: EPH };
@@ -2322,6 +2579,8 @@ client.once('clientReady', async () => {
   if (!me.permissions.has(PermissionFlagsBits.ViewAuditLog)) warnings.push('I cannot see the audit log, so the ANTI-NUKE IS OFF. Give me View Audit Log.');
   if (C.quarantineRoleId && !guild.roles.cache.has(C.quarantineRoleId)) warnings.push('QUARANTINE_ROLE_ID is not a role in this server.');
   if (!C.logChannelId) warnings.push('SECURITY_LOG_CHANNEL_ID is not set, so nothing is logged in Discord.');
+  if (C.review.enabled && !C.review.hrRoles.length) warnings.push('HR_ROLE_IDS is empty, so flagged messages are deleted without asking HR.');
+  for (const id of C.review.hrRoles) if (!guild.roles.cache.has(id)) warnings.push(`HR_ROLE_IDS: ${id} is not a role in this server.`);
   if (!C.whitelist.size) warnings.push('WHITELIST_USER_IDS is empty. Add your other bots so they are not treated as attackers.');
 
   try {
@@ -2397,5 +2656,5 @@ if (require.main === module) {
   });
 } else {
   // loaded by a test: expose the pure parts
-  module.exports = { C, detectDoxx, checkLinks, isPhishingHost, ipLoggerIn, classify, track, statusLines, state, client };
+  module.exports = { C, detectDoxx, checkLinks, isPhishingHost, ipLoggerIn, classify, track, statusLines, state, client, reviews, reviewCard, previewOf, securityCommand };
 }
